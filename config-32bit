@@ -1,4 +1,5 @@
 IMG_NAME="pwnagotchi-32bit"
+RELEASE="bookworm"
 WORK_DIR="/home/jayofelony/work-32bit"
 DEPLOY_DIR="/home/jayofelony/images"
 DEPLOY_COMPRESSION="xz"

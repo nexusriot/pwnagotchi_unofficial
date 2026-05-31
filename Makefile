@@ -10,10 +10,17 @@ BUILD_USER ?= $(shell whoami)
 BUILD_HOME ?= $(shell eval echo ~$(BUILD_USER))
 IMAGE_DIR ?= $(BUILD_HOME)/images
 
+# Pin pi-gen to the last *Bookworm* tags. nexmon (brcmfmac-nexmon-dkms 6.12.2,
+# stage3/04-nexmon) only builds against the Linux 6.12 kernel that Bookworm ships.
+# pi-gen master now defaults to Trixie (kernel 6.18+), which nexmon cannot compile
+# against, so do NOT track the latest pi-gen. Bump these only to another bookworm tag.
+PIGEN_TAG_32 ?= 2025-11-24-raspios-bookworm-armhf
+PIGEN_TAG_64 ?= 2025-11-24-raspios-bookworm-arm64
+
 # clone pi-gen into pi-gen-32bit folder
 32bit:
 	[ -d pi-gen-32bit ] || git clone "https://github.com/RPi-Distro/pi-gen.git" pi-gen-32bit
-	[ -d pi-gen-32bit ] && cd pi-gen-32bit && git pull
+	cd pi-gen-32bit && git fetch --tags --force && git checkout -f $(PIGEN_TAG_32)
 	rm -rf pi-gen-32bit/stage2/EXPORT_IMAGE
 	sed -i "s|WORK_DIR=.*|WORK_DIR=\"$(BUILD_HOME)/work-32bit\"|" config-32bit
 	sed -i "s|DEPLOY_DIR=.*|DEPLOY_DIR=\"$(IMAGE_DIR)\"|" config-32bit
@@ -21,10 +28,10 @@ IMAGE_DIR ?= $(BUILD_HOME)/images
 	mkdir -p $(IMAGE_DIR)
 	sudo chown $(BUILD_USER):$(BUILD_USER) -R $(IMAGE_DIR)
 
-# clone pi-gen arm64 branch into pi-gen-64bit folder
+# clone pi-gen into pi-gen-64bit folder (pinned to a bookworm tag, see above)
 64bit:
-	[ -d pi-gen-64bit ] || git clone --branch arm64 "https://github.com/RPI-Distro/pi-gen.git" pi-gen-64bit
-	[ -d pi-gen-64bit ] && cd pi-gen-64bit && git pull
+	[ -d pi-gen-64bit ] || git clone "https://github.com/RPi-Distro/pi-gen.git" pi-gen-64bit
+	cd pi-gen-64bit && git fetch --tags --force && git checkout -f $(PIGEN_TAG_64)
 	rm -rf pi-gen-64bit/stage2/EXPORT_IMAGE
 	sed -i "s|WORK_DIR=.*|WORK_DIR=\"$(BUILD_HOME)/work-64bit\"|" config-64bit
 	sed -i "s|DEPLOY_DIR=.*|DEPLOY_DIR=\"$(IMAGE_DIR)\"|" config-64bit

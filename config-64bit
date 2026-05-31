@@ -1,5 +1,6 @@
 IMG_NAME="pwnagotchi-64bit"
-WORK_DIR="/home/jayofelony/work-64bit"
-DEPLOY_DIR="/home/jayofelony/images"
+RELEASE="bookworm"
+WORK_DIR="/home/vlad/work-64bit"
+DEPLOY_DIR="/home/vlad/images"
 DEPLOY_COMPRESSION="xz"
 STAGE_LIST="pi-gen-64bit/stage0 pi-gen-64bit/stage1 pi-gen-64bit/stage2 stage3"

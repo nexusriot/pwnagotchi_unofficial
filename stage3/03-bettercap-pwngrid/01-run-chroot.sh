@@ -2,6 +2,11 @@
 
 export PATH=$PATH:/usr/local/go/bin
 
+# Disable Go's signal-based async preemption: it deadlocks the `go` tool when
+# run under qemu-user (this chroot is emulated on the build host). See the
+# longer note in 02-run-chroot.sh. Harmless on native ARM builders.
+export GODEBUG=asyncpreemptoff=1
+
 FOUNDARCH="armv6l"
 if [ $(uname -m) = "armv6l" -o $(uname -m) = "armv7l" ]; then
     export FOUNDARCH=armv6l
