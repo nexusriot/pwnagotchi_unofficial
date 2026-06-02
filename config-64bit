@@ -1,5 +1,5 @@
 IMG_NAME="pwnagotchi-64bit"
-RELEASE="bookworm"
+RELEASE="trixie"
 WORK_DIR="/home/vlad/work-64bit"
 DEPLOY_DIR="/home/vlad/images"
 DEPLOY_COMPRESSION="xz"
