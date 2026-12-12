@@ -100,6 +100,16 @@ lowpower_shutdown_level = 10 # battery percent at which the device will turn off
 shutdown_delay = 45 # seconds before the PiSugar cuts power, must outlast the shutdown
 max_charge_voltage_protection = false #It will limit the battery voltage to about 80% to extend battery life
 
+[main.plugins.pisugar_s]
+enabled = false
+# PiSugar S has no I2C: needs the jumper connected; shows power state + a time based estimate
+battery_runtime_minutes = 120 # estimated full -> empty time while on battery
+charge_minutes = 150 # estimated empty -> full time on external power
+initial_percent = 100 # estimate used the very first run
+show_time_left = false
+lowpower_shutdown = false # shut down when the ESTIMATE reaches the level below
+lowpower_shutdown_level = 10
+
 [main.plugins.pwncrack]
 enabled = false
 key = ""
