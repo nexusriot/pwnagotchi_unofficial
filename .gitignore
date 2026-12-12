@@ -1,4 +1,8 @@
 *.pyc
+__pycache__/
+*.egg-info/
+build/
+dist/
 .vscode
 config-32bit
 config-64bit

@@ -1,19 +1,66 @@
 #!/usr/bin/env bash
 set -e
 
-# name of the ethernet gadget interface on the host
-USB_IFACE=${1:-enx002282ffff20}
-USB_IFACE_IP=10.0.0.1
-USB_IFACE_NET=10.0.0.0/24
-# host interface to use for upstream connection
-UPSTREAM_IFACE=${2:-wlp2s0}
+# Share this computer's internet connection with a pwnagotchi plugged in over
+# USB.
+#
+# The image's rpi-usb-gadget package does NOT use a fixed 10.0.0.2 address any
+# more. By default the unit runs usb0 in "shared" mode (unit = 10.12.194.1,
+# hands this computer a DHCP lease, no internet for the unit). Its ics-watch
+# service only switches usb0 to DHCP-client mode - which is what gives the unit
+# internet - once it sees a known connection-sharing gateway answer on the
+# link: 10.42.0.1 (NetworkManager "shared"), 192.168.137.1 (Windows ICS) or
+# 192.168.2.1 (macOS Internet Sharing). A hand-assigned 10.0.0.1 with a NAT
+# rule, as this script used to set up, is never detected.
+#
+# So: put the host side of the link into NetworkManager's "shared" mode, which
+# gives it 10.42.0.1 and runs DHCP + NAT for the unit.
+#
+# usage: sudo ./linux_connection_share.sh [usb-interface]
 
-ip addr add "$USB_IFACE_IP/24" dev "$USB_IFACE"
-ip link set "$USB_IFACE" up
+CON_NAME="pwnagotchi-usb"
 
-iptables -A FORWARD -o "$UPSTREAM_IFACE" -i "$USB_IFACE" -s "$USB_IFACE_NET" -m conntrack --ctstate NEW -j ACCEPT
-iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -t nat -F POSTROUTING
-iptables -t nat -A POSTROUTING -o "$UPSTREAM_IFACE" -j MASQUERADE
+if ! command -v nmcli >/dev/null 2>&1; then
+  echo "nmcli not found. Without NetworkManager, give the USB interface the" >&2
+  echo "address 10.42.0.1/24 and run a DHCP server + NAT on it yourself." >&2
+  exit 1
+fi
 
-echo 1 > /proc/sys/net/ipv4/ip_forward
+# find the gadget interface by its USB ethernet driver unless one was given
+USB_IFACE=${1:-}
+if [ -z "$USB_IFACE" ]; then
+  for dev in /sys/class/net/*; do
+    drv="$(basename "$(readlink -f "$dev/device/driver" 2>/dev/null)" 2>/dev/null)"
+    case "$drv" in
+      cdc_ether|rndis_host|cdc_ncm|cdc_eem|cdc_subset)
+        USB_IFACE="$(basename "$dev")"
+        break
+        ;;
+    esac
+  done
+fi
+
+if [ -z "$USB_IFACE" ] || [ ! -e "/sys/class/net/$USB_IFACE" ]; then
+  echo "USB gadget interface not found - is the unit plugged into its data port?" >&2
+  echo "usage: $0 [usb-interface]   (see 'ip link' for the name, e.g. enx...)" >&2
+  exit 1
+fi
+
+echo "Sharing internet with the unit on $USB_IFACE"
+
+nmcli connection delete "$CON_NAME" >/dev/null 2>&1 || true
+nmcli connection add type ethernet ifname "$USB_IFACE" con-name "$CON_NAME" \
+  ipv4.method shared ipv6.method disabled connection.autoconnect yes >/dev/null
+nmcli connection up "$CON_NAME" >/dev/null
+
+# Docker sets the FORWARD policy to DROP, which silently blocks the shared
+# traffic. DOCKER-USER only exists when Docker is installed.
+if command -v iptables >/dev/null 2>&1 && iptables -nL DOCKER-USER >/dev/null 2>&1; then
+  iptables -C DOCKER-USER -i "$USB_IFACE" -j ACCEPT 2>/dev/null ||
+    iptables -I DOCKER-USER -i "$USB_IFACE" -j ACCEPT
+  iptables -C DOCKER-USER -o "$USB_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null ||
+    iptables -I DOCKER-USER -o "$USB_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+fi
+
+echo "Done. The unit switches to client mode within about a minute and gets a"
+echo "10.42.0.x address. Find it with:  ip neigh show dev $USB_IFACE"
