@@ -30,6 +30,10 @@ class ConnectionMonitor:
     # only for a bounded window so an address-less link doesn't poll forever.
     UI_SETTLE_INTERVAL = 2
     UI_SETTLE_WINDOW = 12
+    # A status query that fails once says nothing about the link, but one that
+    # keeps failing means bluetoothd itself is hung or gone. After this many
+    # consecutive failed polls, reset the stack instead of waiting forever.
+    UNKNOWN_STATUS_HEAL_THRESHOLD = 6
 
     def __init__(self, connection_manager, logger=None, options=None):
         self.logger = logger or logging.getLogger(__name__)
@@ -62,6 +66,7 @@ class ConnectionMonitor:
         self.reconnect_interval = self.options.get("reconnect_interval", self.DEFAULT_RECONNECT_INTERVAL)
         self.reconnect_fast_interval = self.options.get("reconnect_fast_interval", self.DEFAULT_RECONNECT_FAST_INTERVAL)
         self._disconnected_cycles = 0
+        self._unknown_streak = 0
 
         # Half-open PAN watchdog: the link can report "connected" while no traffic
         # actually passes (combo-chip coexistence). Detect it by probing the phone
@@ -209,6 +214,9 @@ class ConnectionMonitor:
                 continue
             if not status:
                 continue
+            if status.get("unknown"):
+                # Status query failed - no information, not a drop.
+                continue
             self._cache_ui_status(mac, status)
             if not status.get("connected"):
                 return
@@ -236,6 +244,11 @@ class ConnectionMonitor:
 
         if preferred and any(d.mac == preferred for d in devices):
             self._picked_device = next((d for d in devices if d.mac == preferred), None)
+            return preferred
+        if preferred and not getattr(self.connection, "trusted_listing_ok", True):
+            # BlueZ couldn't be queried, so the list is incomplete - that is not
+            # evidence the device was unpaired. Keep watching it; the status
+            # poll will report "unknown" and escalate if this persists.
             return preferred
         for d in devices:
             if getattr(d, "has_nap", False):
@@ -270,6 +283,16 @@ class ConnectionMonitor:
                     self._current_mac = mac
 
                 status = self.connection.get_full_status(mac)
+                if status and status.get("unknown"):
+                    # The status query itself failed (bluetoothctl slow/hung).
+                    # That says nothing about the link, so don't declare a drop
+                    # and don't reconnect - just look again shortly.
+                    self._unknown_streak += 1
+                    if self._unknown_streak >= self.UNKNOWN_STATUS_HEAL_THRESHOLD:
+                        self._heal_unresponsive_stack()
+                    self._stop.wait(self.UI_REFRESH_INTERVAL)
+                    continue
+                self._unknown_streak = 0
                 self._cache_ui_status(mac, status)
                 if not status:
                     self._adaptive_wait()
@@ -330,6 +353,8 @@ class ConnectionMonitor:
                     if self._stop.wait(1):
                         return self.last_known_connected
                     status = self.connection.get_full_status(mac)
+                    if status and status.get("unknown"):
+                        continue
                     if status:
                         # Track connect progress on the display in near-real-time
                         # so it doesn't sit on the stale "Paired" snapshot.
@@ -358,6 +383,21 @@ class ConnectionMonitor:
             self.logger.error(f"Reconnect failed: {e}")
             self._handle_reconnect_failure(mac)
             return False
+
+    def _heal_unresponsive_stack(self):
+        """bluetoothd has not answered a status query for many polls in a row.
+        Reset the stack through the service's recovery ladder (rate-limited
+        there), then let the loop reconnect."""
+        self._unknown_streak = 0
+        self.logger.warning("Bluetooth status unavailable for too long - resetting the Bluetooth stack")
+        try:
+            if self.heal_callback:
+                self.heal_callback("status queries keep failing")
+            else:
+                self.connection.force_restart_bluetooth()
+        except Exception as e:
+            self.logger.error(f"Bluetooth reset failed: {e}")
+        self.last_known_connected = False
 
     def _check_half_open_link(self):
         """Detect a half-open PAN link (bnep up but phone unreachable) and, unless

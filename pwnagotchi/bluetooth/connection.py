@@ -32,6 +32,8 @@ class ConnectionManager:
     SUBPROCESS_TIMEOUT_NORMAL = 3
     SUBPROCESS_TIMEOUT_STANDARD = 5
     SUBPROCESS_TIMEOUT_LONG = 10
+    # Per-attempt timeouts for a `bluetoothctl info` status query (see get_status)
+    STATUS_QUERY_TIMEOUTS = (3, 8)
     PROCESS_CLEANUP_DELAY = 0.2
     DBUS_OPERATION_RETRY_DELAY = 0.1
     NAP_CONNECT_TIMEOUT = 20
@@ -59,6 +61,9 @@ class ConnectionManager:
         self.current_passkey = None  # Last passkey shown during pairing (for UI)
         self.pairing_agent = None  # Set by BluetoothService; auto-confirms passkeys
         self._consecutive_busy = 0  # Consecutive br-connection-busy errors (wedge detector)
+        # False when the last get_trusted_devices() could not actually query
+        # BlueZ, so an empty list then means "don't know", not "no devices".
+        self.trusted_listing_ok = True
 
     def _strip_ansi_codes(self, text):
         """Remove ANSI escape codes from text."""
@@ -97,17 +102,10 @@ class ConnectionManager:
                 return None
         except subprocess.TimeoutExpired:
             self.logger.error(f"Command timeout ({timeout}s): {' '.join(cmd)}")
-            if cmd and len(cmd) > 0 and cmd[0] == "bluetoothctl":
-                try:
-                    subprocess.run(
-                        ["pkill", "-9", "bluetoothctl"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=2,
-                    )
-                    time.sleep(self.PROCESS_CLEANUP_DELAY)
-                except Exception as e:
-                    self.logger.debug(f"Process kill failed: {e}")
+            # subprocess.run() already killed the timed-out child. Do NOT pkill
+            # every bluetoothctl here: that also kills the persistent pairing
+            # agent and any status query running on another thread, whose empty
+            # output then reads as "device disconnected".
             return "Timeout"
         except Exception as e:
             self.logger.error(f"Command failed: {' '.join(cmd)} - {e}")
@@ -140,6 +138,37 @@ class ConnectionManager:
                 return False
         return True
 
+    def controller_alive(self):
+        """True if the controller itself answers an HCI command.
+
+        is_responsive() only proves bluetoothd answers on D-Bus. When the
+        controller firmware wedges, bluetoothd still answers (and still reports
+        the adapter as powered) while every HCI command times out in the kernel
+        ("hci0: command 0x0c1a tx timeout" / "Opcode ... failed: -110"). A
+        daemon restart can't clear that, so the caller needs to know in order to
+        escalate to a module reload. Read Local Name is a harmless round trip.
+        Returns True when the probe can't be run, so a missing tool never
+        triggers an escalation by itself.
+        """
+        try:
+            result = subprocess.run(
+                ["hciconfig", "hci0", "name"],
+                capture_output=True,
+                text=True,
+                timeout=self.SUBPROCESS_TIMEOUT_LONG,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        except Exception as e:
+            self.logger.debug(f"Controller probe unavailable: {e}")
+            return True
+        out = (result.stdout or "") + (result.stderr or "")
+        if "timed out" in out.lower():
+            return False
+        if result.returncode != 0:
+            self.logger.debug(f"Controller probe inconclusive: {out.strip()[:120]}")
+        return True
+
     def force_restart_bluetooth(self):
         """Force-restart bluetooth to clear a wedged/busy controller, then wait
         for it to become responsive.
@@ -168,6 +197,12 @@ class ConnectionManager:
             if self.is_responsive():
                 self._run_cmd(["bluetoothctl", "power", "on"], capture=True, timeout=self.SUBPROCESS_TIMEOUT_NORMAL)
                 self._consecutive_busy = 0
+                if not self.controller_alive():
+                    # Daemon is back but the controller still ignores HCI
+                    # commands - a restart didn't help. Report failure so the
+                    # caller escalates to a module reload.
+                    self.logger.warning("Bluetooth daemon restarted but the controller is not answering HCI commands")
+                    return False
                 self.logger.info("Bluetooth restarted and responsive")
                 return True
         self.logger.warning("Bluetooth still not responsive after restart")
@@ -216,6 +251,9 @@ class ConnectionManager:
             if self.is_responsive():
                 self._run_cmd(["bluetoothctl", "power", "on"], capture=True, timeout=self.SUBPROCESS_TIMEOUT_NORMAL)
                 self._consecutive_busy = 0
+                if not self.controller_alive():
+                    # May still be loading firmware - keep polling until the deadline.
+                    continue
                 self.logger.info("Bluetooth module reloaded and controller responsive")
                 return True
         self.logger.warning("Bluetooth still not responsive after module reload")
@@ -231,16 +269,25 @@ class ConnectionManager:
             }
 
         try:
-            info = self._run_cmd(
-                ["bluetoothctl", "info", mac],
-                capture=True,
-                timeout=self.SUBPROCESS_TIMEOUT_NORMAL,
-            )
-            if not info:
+            # A slow or failed query is NOT a disconnect. On a loaded board
+            # (boot, bettercap start-up, swap) bluetoothctl can exceed its
+            # timeout while the link is perfectly healthy; reporting that as
+            # "connected: False" sends the monitor down the full reconnect path,
+            # which tears the working link down. Retry with more headroom and,
+            # failing that, say "unknown" so callers leave the link alone.
+            info = None
+            for timeout in self.STATUS_QUERY_TIMEOUTS:
+                info = self._run_cmd(["bluetoothctl", "info", mac], capture=True, timeout=timeout)
+                if info and info != "Timeout" and ("Paired:" in info or "not available" in info):
+                    break
+                info = None
+            if info is None:
+                self.logger.warning(f"Could not read Bluetooth status for {mac} - treating as unknown")
                 return {
                     "paired": False,
                     "trusted": False,
                     "connected": False,
+                    "unknown": True,
                 }
 
             status = {
@@ -349,6 +396,12 @@ class ConnectionManager:
                 timeout=self.SUBPROCESS_TIMEOUT_NORMAL,
             )
             if con and con != "Timeout" and mac.upper() in con.upper():
+                # Only "stale" if BlueZ positively reports the device as
+                # disconnected. If BlueZ says connected, or couldn't be asked,
+                # this is a live link - disconnecting it would drop the tether.
+                status = self.get_status(mac)
+                if status.get("unknown") or status.get("connected"):
+                    return
                 self.logger.info(f"Clearing stale link to {mac} before connecting")
                 self._run_cmd(
                     ["bluetoothctl", "disconnect", mac],
@@ -893,6 +946,7 @@ class ConnectionManager:
             capture=True,
             timeout=self.SUBPROCESS_TIMEOUT_NORMAL,
         )
+        self.trusted_listing_ok = result is not None and result != "Timeout"
         if not result:
             return devices
 
@@ -909,7 +963,8 @@ class ConnectionManager:
                         capture=True,
                         timeout=self.SUBPROCESS_TIMEOUT_NORMAL,
                     )
-                    if not info:
+                    if not info or info == "Timeout":
+                        self.trusted_listing_ok = False
                         continue
                     if "Trusted: yes" in info:
                         devices.append(BluetoothDevice(

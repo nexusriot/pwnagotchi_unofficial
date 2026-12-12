@@ -303,6 +303,15 @@ class BluetoothService:
                     self._message = f"Checking pairing status with {name}..."
 
                 status = self.connection.get_status(mac)
+                if status and status.get("unknown"):
+                    # Can't tell paired from unpaired right now. Don't guess
+                    # "unpaired" and start re-pairing a bonded phone - bail out
+                    # and let the monitor retry.
+                    self.logger.warning("Bluetooth status unavailable - skipping this connect attempt")
+                    with self._lock:
+                        self._status = self.STATE_IDLE
+                        self._message = "Bluetooth busy - will retry"
+                    return False
 
                 # If device is not paired, pair first
                 if not status or not status.get("paired"):
@@ -367,10 +376,24 @@ class BluetoothService:
                 # trigger the self-heal (bluetooth restart), recreate bnep0, and break
                 # consumers bound to it (e.g. pwn-companion's discovery socket).
                 nap_connected = False
+                link_already_usable = False
                 pre_status = self.connection.get_full_status(mac)
+                if pre_status and pre_status.get("unknown"):
+                    self.logger.warning("Bluetooth status unavailable - skipping this connect attempt")
+                    with self._lock:
+                        self._status = self.STATE_IDLE
+                        self._message = "Bluetooth busy - will retry"
+                    return False
                 if pre_status and pre_status.get("connected") and pre_status.get("pan_active"):
                     self.logger.info("Device already connected with active PAN - skipping NAP connect")
                     nap_connected = True
+                    # A live PAN that already holds an address needs no DHCP
+                    # either: re-running it releases the working lease first
+                    # (dhcpcd -k), taking the tether down for no reason.
+                    ip4 = pre_status.get("ip_address")
+                    link_already_usable = bool(
+                        (ip4 and not ip4.startswith("169.254.")) or pre_status.get("ipv6")
+                    )
                 else:
                     # Connect to NAP profile
                     self.logger.info("Connecting to NAP profile...")
@@ -427,15 +450,18 @@ class BluetoothService:
                     if iface:
                         self.logger.info(f"✓ PAN interface active: {iface}")
 
-                        # Request a DHCP lease
-                        self.logger.info(f"Setting up {iface} for DHCP...")
-                        if self.network.setup_dhcp(iface):
-                            self.logger.info("✓ Network setup successful")
+                        if link_already_usable:
+                            self.logger.info(f"{iface} already has an address - keeping the existing lease")
                         else:
-                            self.logger.warning("Network setup may have failed, continuing...")
+                            # Request a DHCP lease
+                            self.logger.info(f"Setting up {iface} for DHCP...")
+                            if self.network.setup_dhcp(iface):
+                                self.logger.info("✓ Network setup successful")
+                            else:
+                                self.logger.warning("Network setup may have failed, continuing...")
 
-                        # Poll for the lease (IPv4 or global IPv6) instead of sleeping blindly
-                        self.network.wait_for_interface_ip(iface, timeout=8)
+                            # Poll for the lease (IPv4 or global IPv6) instead of sleeping blindly
+                            self.network.wait_for_interface_ip(iface, timeout=8)
 
                         # A PAN/DHCP route can shadow loopback - keep bettercap's
                         # localhost API reachable by repairing the lo route.
